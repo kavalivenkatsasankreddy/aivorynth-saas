@@ -39,7 +39,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
-    "gemini-3.8-flash"
+    "gemini-3.5-flash-lite"
 ).strip()
 
 runtime_config = {
@@ -48,9 +48,8 @@ runtime_config = {
 
 _default_fallbacks = [
     GEMINI_MODEL,
-    "gemini-3.8-flash",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
 ]
 
 FALLBACK_MODELS = list(dict.fromkeys(m for m in _default_fallbacks if m))
@@ -134,7 +133,7 @@ class AgentCreate(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     role: str = Field(min_length=2, max_length=120)
     instructions: str = Field(min_length=10, max_length=3000)
-    model: str = Field(default="gemini-3.8-flash", max_length=80)
+    model: str = Field(default="gemini-3.5-flash-lite", max_length=80)
     color: str = Field(default="violet", max_length=20)
 
 
@@ -143,7 +142,7 @@ class AgentUpdate(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     role: str = Field(min_length=2, max_length=120)
     instructions: str = Field(min_length=10, max_length=3000)
-    model: str = Field(default="gemini-3.8-flash", max_length=80)
+    model: str = Field(default="gemini-3.5-flash-lite", max_length=80)
     color: str = Field(default="violet", max_length=20)
 
 
@@ -349,6 +348,15 @@ def init_db() -> None:
                 """,
                 default_agents,
             )
+
+        conn.execute(
+            """
+            UPDATE agents
+            SET model = ?
+            WHERE model IN ('gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite')
+            """,
+            (GEMINI_MODEL,),
+        )
 
 
 @app.on_event("startup")
@@ -1004,245 +1012,3 @@ def resolve_selected_agents(agent_ids: list[str] | None) -> list[dict[str, Any]]
             detail="Select at least one agent to run the workflow."
         )
     return selected
-
-
-@app.get("/api/tasks")
-def list_tasks() -> list[dict[str, Any]]:
-
-    with db() as conn:
-
-        rows = conn.execute("""
-            SELECT id, objective, status, result, created_at
-            FROM tasks
-            ORDER BY created_at DESC
-            LIMIT 25
-        """).fetchall()
-
-    return [dict(row) for row in rows]
-
-
-@app.post("/api/tasks/stream")
-def stream_task(request: TaskRequest) -> StreamingResponse:
-
-    selected_agents = resolve_selected_agents(request.agent_ids)
-    task_id = str(uuid.uuid4())
-    created_at = datetime.now(timezone.utc).isoformat()
-    total = len(selected_agents)
-
-    def event_generator() -> Iterator[str]:
-        yield json.dumps({
-            "type": "start",
-            "total": total,
-            "agents": [
-                {"id": a["id"], "name": a["name"], "role": a["role"]}
-                for a in selected_agents
-            ],
-        }) + "\n"
-
-        try:
-            sections: list[str] = ["# AIVORYNTH - FINAL AI REPORT"]
-            prior_outputs: list[str] = []
-
-            for idx, agent in enumerate(selected_agents, start=1):
-                yield json.dumps({
-                    "type": "agent_start",
-                    "index": idx,
-                    "total": total,
-                    "agent": {
-                        "id": agent["id"],
-                        "name": agent["name"],
-                        "role": agent["role"],
-                        "model": agent["model"],
-                    },
-                }) + "\n"
-
-                if idx > 1 and not runtime_config["demo_mode"]:
-                    time.sleep(3)
-
-                if prior_outputs:
-                    context = (
-                        f"OBJECTIVE:\n{request.objective}\n\n"
-                        f"PREVIOUS AGENT OUTPUTS:\n" + "\n\n".join(prior_outputs)
-                    )
-                else:
-                    context = request.objective
-
-                output = run_agent(
-                    agent["name"],
-                    agent["instructions"],
-                    context,
-                    preferred_model=agent["model"],
-                )
-
-                prior_outputs.append(f"--- {agent['name'].upper()} ---\n{output}")
-                sections.append(f"## {idx}. {agent['name']}\n\n{output}")
-
-                yield json.dumps({
-                    "type": "agent_done",
-                    "index": idx,
-                    "total": total,
-                    "agent": {
-                        "id": agent["id"],
-                        "name": agent["name"],
-                    },
-                }) + "\n"
-
-            result = "\n\n".join(sections)
-
-            with db() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO tasks
-                    (id, objective, status, result, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (task_id, request.objective, "completed", result, created_at),
-                )
-
-            yield json.dumps({
-                "type": "complete",
-                "task": {
-                    "id": task_id,
-                    "objective": request.objective,
-                    "status": "completed",
-                    "result": result,
-                    "created_at": created_at,
-                },
-            }) + "\n"
-
-        except Exception as exc:
-            err_msg = f"Workflow failed: {type(exc).__name__}: {exc}"
-            print(f"[AIVORYNTH ERROR] {err_msg}")
-            with db() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO tasks
-                    (id, objective, status, result, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (task_id, request.objective, "failed", err_msg, created_at),
-                )
-            yield json.dumps({
-                "type": "error",
-                "detail": err_msg,
-            }) + "\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="application/x-ndjson",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-@app.post("/api/tasks")
-def create_task(request: TaskRequest) -> dict[str, Any]:
-
-    selected_agents = resolve_selected_agents(request.agent_ids)
-    task_id = str(uuid.uuid4())
-    created_at = datetime.now(timezone.utc).isoformat()
-
-    try:
-
-        sections: list[str] = ["# AIVORYNTH - FINAL AI REPORT"]
-        prior_outputs: list[str] = []
-
-        for idx, agent in enumerate(selected_agents, start=1):
-            if idx > 1 and not runtime_config["demo_mode"]:
-                time.sleep(3)
-
-            if prior_outputs:
-                context = (
-                    f"OBJECTIVE:\n{request.objective}\n\n"
-                    f"PREVIOUS AGENT OUTPUTS:\n" + "\n\n".join(prior_outputs)
-                )
-            else:
-                context = request.objective
-
-            output = run_agent(
-                agent["name"],
-                agent["instructions"],
-                context,
-                preferred_model=agent["model"],
-            )
-
-            prior_outputs.append(f"--- {agent['name'].upper()} ---\n{output}")
-            sections.append(f"## {idx}. {agent['name']}\n\n{output}")
-
-        result = "\n\n".join(sections)
-        status = "completed"
-
-    except Exception as exc:
-
-        status = "failed"
-        result = f"Workflow failed: {type(exc).__name__}: {exc}"
-        print(f"[AIVORYNTH ERROR] {result}")
-
-    with db() as conn:
-
-        conn.execute("""
-            INSERT INTO tasks
-            (id, objective, status, result, created_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            task_id,
-            request.objective,
-            status,
-            result,
-            created_at
-        ))
-
-    if status == "failed":
-
-        raise HTTPException(
-            status_code=502,
-            detail=result
-        )
-
-    return {
-        "id": task_id,
-        "objective": request.objective,
-        "status": status,
-        "result": result,
-        "created_at": created_at
-    }
-
-
-# ==================================================
-# PRODUCTION FRONTEND BUNDLE SERVING (SPA)
-# ==================================================
-
-if (FRONTEND_DIST / "assets").is_dir():
-    app.mount(
-        "/assets",
-        StaticFiles(directory=str(FRONTEND_DIST / "assets")),
-        name="frontend-assets",
-    )
-
-
-@app.get("/{full_path:path}", include_in_schema=False)
-def serve_spa(full_path: str) -> Any:
-
-    if full_path.startswith("api/") or full_path == "api":
-        raise HTTPException(status_code=404, detail="API endpoint not found")
-
-    if FRONTEND_DIST.is_dir():
-        candidate = (FRONTEND_DIST / full_path).resolve()
-        if (
-            full_path
-            and str(candidate).startswith(str(FRONTEND_DIST.resolve()))
-            and candidate.is_file()
-        ):
-            return FileResponse(candidate)
-
-        index_file = FRONTEND_DIST / "index.html"
-        if index_file.is_file():
-            return FileResponse(index_file)
-
-    return {
-        "service": "Aivorynth API",
-        "status": "running",
-        "frontend": "Run 'npm run build' in frontend/ to serve the compiled UI from port 8000.",
-    }
